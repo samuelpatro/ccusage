@@ -2408,6 +2408,93 @@ fn skips_an_omp_fork_copy_whose_missing_cost_total_omp_filled() {
     assert!((total_cost - 0.47).abs() < 1e-9, "total_cost={total_cost}");
 }
 
+#[test]
+fn skips_an_omp_fork_copy_whose_missing_total_tokens_omp_filled_with_orchestration() {
+    let fixture = Fixture::new();
+    let store = fixture.create_dir_all("store");
+    let original = |total_tokens: Option<u64>| {
+        let mut usage = json!({
+            "input": 100,
+            "output": 10,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "orchestration": {"input": 40, "output": 4, "cacheRead": 0},
+            "cost": {"input": 0.001, "output": 0.001, "cacheRead": 0, "cacheWrite": 0, "total": 0.002},
+        });
+        if let Some(total_tokens) = total_tokens {
+            usage["totalTokens"] = json!(total_tokens);
+        }
+        [
+            omp_user_line("u1", None, "2026-01-01T10:00:01.000Z"),
+            json!({
+                "type": "message",
+                "id": "a1",
+                "parentId": "u1",
+                "timestamp": "2026-01-01T10:00:05.000Z",
+                "message": {"role": "assistant", "model": "gpt-5", "usage": usage},
+            })
+            .to_string(),
+        ]
+    };
+    fixture.write_file(
+        "store/--work--/2026-01-01T10-00-00-000Z_parent.jsonl",
+        [
+            omp_title_line(),
+            omp_session_line("parent", "2026-01-01T10:00:00.000Z", None),
+        ]
+        .into_iter()
+        .chain(original(None))
+        .collect::<Vec<_>>()
+        .join("\n"),
+    );
+    fixture.write_file(
+        "store/--work--/2026-01-01T11-00-00-000Z_fork.jsonl",
+        [
+            omp_title_line(),
+            omp_session_line("fork", "2026-01-01T11:00:00.000Z", Some("parent")),
+        ]
+        .into_iter()
+        .chain(original(Some(154)))
+        .chain([
+            omp_user_line("u2", Some("a1"), "2026-01-01T11:00:01.000Z"),
+            json!({
+                "type": "message",
+                "id": "b1",
+                "parentId": "u2",
+                "timestamp": "2026-01-01T11:00:05.000Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "gpt-5",
+                    "usage": {
+                        "input": 200,
+                        "output": 20,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                        "totalTokens": 220,
+                        "cost": {"input": 0.002, "output": 0.002, "cacheRead": 0, "cacheWrite": 0, "total": 0.004},
+                    },
+                },
+            })
+            .to_string(),
+        ])
+        .collect::<Vec<_>>()
+        .join("\n"),
+    );
+
+    let entries = load_store(&SharedArgs::default(), vec![store]);
+    assert_eq!(
+        sessions_and_inputs(&entries),
+        [("fork", 200), ("parent", 100)]
+    );
+    let total_tokens = entries
+        .iter()
+        .map(|entry| {
+            ccusage_core::total_usage_tokens(entry.usage).saturating_add(entry.extra_total_tokens)
+        })
+        .sum::<u64>();
+    assert_eq!(total_tokens, 330);
+}
+
 fn assistant_line_with_cost_text(
     id: &str,
     parent_id: &str,
